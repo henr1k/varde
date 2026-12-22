@@ -258,3 +258,62 @@ class TestCheckConnection:
         with patch.object(coach_engine.anthropic, "Anthropic", return_value=client):
             coach_engine.generate_report("# pack", date(2026, 11, 16), haiku, language="English")
         assert "fallbacks" not in client.beta.messages.stream.call_args.kwargs
+
+
+class TestProviderErrorText:
+    CREDIT = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing."
+
+    def _anthropic(self, cls, status: int, body):
+        return cls("raw message", response=MagicMock(status_code=status), body=body)
+
+    def test_rejected_request_shows_the_providers_reason(self):
+        err = self._anthropic(
+            anthropic.BadRequestError,
+            400,
+            {"type": "error", "error": {"type": "invalid_request_error", "message": self.CREDIT}},
+        )
+        assert coach_service._error_text(err) == f"The provider rejected the request: {self.CREDIT}"
+
+    def test_openai_shaped_body_is_understood(self):
+        err = openai.BadRequestError(
+            "raw", response=MagicMock(status_code=400), body={"message": "Model is overloaded"}
+        )
+        assert coach_service._error_text(err) == "The provider rejected the request: Model is overloaded"
+
+    def test_key_shaped_text_is_masked(self):
+        body = {"error": {"message": "Key sk-ant-api03-abcdefghijkl is invalid for this org"}}
+        text = coach_service._error_text(self._anthropic(anthropic.BadRequestError, 400, body))
+        assert "abcdefghijkl" not in text and "[redacted]" in text
+
+    def test_rejection_without_a_message_names_the_status(self):
+        err = self._anthropic(anthropic.UnprocessableEntityError, 422, None)
+        assert coach_service._error_text(err) == "The provider rejected the request (HTTP 422)."
+
+    def test_key_and_model_errors_keep_their_short_text(self):
+        assert coach_service._error_text(self._anthropic(anthropic.PermissionDeniedError, 403, None)) == (
+            "The provider rejected the API key."
+        )
+        assert coach_service._error_text(self._anthropic(anthropic.NotFoundError, 404, None)) == (
+            "The provider does not offer that model."
+        )
+
+    def test_server_errors_and_unreachable_providers(self):
+        assert "HTTP 529" in coach_service._error_text(self._anthropic(anthropic.InternalServerError, 529, None))
+        assert coach_service._error_text(anthropic.APIConnectionError(request=MagicMock())) == (
+            "The provider could not be reached (APIConnectionError)."
+        )
+
+    @patch.object(coach_engine, "generate_report")
+    def test_a_failed_update_stores_the_reason(self, generate, db):
+        _save(db)
+        generate.side_effect = self._anthropic(
+            anthropic.BadRequestError, 400, {"error": {"type": "invalid_request_error", "message": self.CREDIT}}
+        )
+        with (
+            patch.object(coach_service, "_read_athlete") as read,
+            patch.object(coach_service.coach_context, "build", return_value="# pack"),
+        ):
+            read.return_value = SimpleNamespace(inputs=MagicMock(), today=date(2026, 11, 16), language="English")
+            coach_service.run_due_updates(SERVER, NOW, db)
+        attempt = coach_crud.get_latest_report(1, db, ok_only=False)
+        assert attempt.status == "error" and "credit balance is too low" in attempt.error

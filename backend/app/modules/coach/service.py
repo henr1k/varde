@@ -6,6 +6,7 @@ conditional ``UPDATE`` and runs the update. Reading data, calling Claude and sto
 are separate transactions, so no database connection is held while the model works.
 """
 
+import re
 import statistics
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -431,15 +432,42 @@ def check_model_connection(user_id: int, config: CoachConfig, db: Session) -> co
     return coach_schema.CoachConnectionTest(ok=True, detail=detail)
 
 
+#: Anything shaped like an API key is masked before a provider message is stored or shown.
+_KEY_PATTERN = re.compile(r"\b(sk|rk|pk|key)[-_][A-Za-z0-9_-]{6,}", re.IGNORECASE)
+
+
+def _provider_message(err: Exception) -> str | None:
+    """The provider's own explanation from an error response, if it sent one (both SDKs' shapes)."""
+    body = getattr(err, "body", None)
+    message = None
+    if isinstance(body, dict):
+        error = body.get("error")
+        message = error.get("message") if isinstance(error, dict) else body.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return None
+    return _KEY_PATTERN.sub("[redacted]", message.strip())[:300]
+
+
 def _error_text(err: Exception) -> str:
-    """A short, key-free description of a provider error for the user."""
+    """A short, key-free description of a provider error for the user.
+
+    A request the provider rejected (4xx) shows the provider's own reason, e.g. that the account
+    is out of credit; only failures to reach the provider are described as such.
+    """
+    if isinstance(err, coach_engine.CoachEngineError):
+        return str(err)
     status_code = getattr(err, "status_code", None)
     if status_code in (401, 403):
         return "The provider rejected the API key."
     if status_code == 404:
         return "The provider does not offer that model."
-    if isinstance(err, coach_engine.CoachEngineError):
-        return str(err)
+    if isinstance(status_code, int) and 400 <= status_code < 500:
+        reason = _provider_message(err)
+        if reason:
+            return f"The provider rejected the request: {reason}"
+        return f"The provider rejected the request (HTTP {status_code})."
+    if isinstance(status_code, int):
+        return f"The provider had an error (HTTP {status_code}); the coach tries again on the next update."
     return f"The provider could not be reached ({type(err).__name__})."
 
 

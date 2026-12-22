@@ -177,7 +177,10 @@ const contextQuery = useCoachContextQuery(isContextOpen)
           {{ report ? t('coach.pending') : t('coach.firstPlan') }}
         </Alert>
         <Alert v-else-if="dashboard.latestAttempt?.status === 'error'" kind="error">
-          {{ t('coach.failed') }}
+          <p>{{ t('coach.failed') }}</p>
+          <p v-if="dashboard.latestAttempt.error" class="mt-1">
+            {{ dashboard.latestAttempt.error }}
+          </p>
         </Alert>
 
         <div v-if="report" class="grid grid-cols-1 gap-4 lg:grid-cols-3">
